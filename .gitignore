@@ -1,0 +1,36 @@
+# Secrets & API keys (NEVER commit)
+api-keys.json
+.env
+.env.*
+**/.env
+**/.env.*
+**/.env.team
+
+# Official competition tasks (keep untouched to preserve CHECKSUMS.json)
+kit/tasks/
+
+# Run outputs, logs, and submission bundles
+kit/jobs/
+jobs/
+kit/batch_*.zip
+batch_*.zip
+*.zip
+
+# Python & virtual environments
+.venv/
+venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
