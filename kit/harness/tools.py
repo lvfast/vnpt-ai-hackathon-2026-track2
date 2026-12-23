@@ -53,7 +53,9 @@ CORE_TOOLS: list[dict[str, Any]] = [
             "description": (
                 "Inspect an image file (.png, .jpg, .jpeg, .webp, .bmp) OR render a page of a PDF file (.pdf) "
                 "inside the container so you can visually read text, tables, invoices, stamps, and signatures. "
-                "Supports optional `crop` [x1, y1, x2, y2] in normalized 0..1000 coordinates to zoom into dense areas."
+                "Supports optional `crop` [x1, y1, x2, y2] in normalized 0..1000 coordinates to zoom into dense areas. "
+                "Limit: at most 4 successful reads per (file, page) — read the full image once, then at most 3 large "
+                "crops, and write what you read to /tmp/ocr_notes.txt instead of re-cropping."
             ),
             "parameters": {
                 "type": "object",
@@ -217,6 +219,9 @@ with tempfile.TemporaryDirectory(prefix="himg_") as td:
 """
 
 
+READABLE_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".pdf"})
+
+
 async def read_container_image(
     environment: BaseEnvironment,
     path: str,
@@ -226,6 +231,13 @@ async def read_container_image(
     max_dim: int = 1400,
 ) -> tuple[str, str | None]:
     """Return (text_description, data_url_or_None)."""
+    ext = ("." + path.rsplit(".", 1)[-1].lower()) if "." in path.rsplit("/", 1)[-1] else ""
+    if ext not in READABLE_IMAGE_EXTS:
+        return (
+            f"ERROR: read_image chỉ đọc ảnh/PDF ({', '.join(sorted(READABLE_IMAGE_EXTS))}); `{path}` không phải. "
+            "Với file văn bản/bảng (.csv, .txt, .json, .xlsx...) hãy dùng run_shell (head, python3, openpyxl).",
+            None,
+        )
     crop_arg = json.dumps(crop) if crop else "null"
     cmd = (
         f"python3 -c {shlex.quote(_IMAGE_PREP_SCRIPT.strip())} "
@@ -505,7 +517,11 @@ print('ERRORS:', json.dumps(errs, ensure_ascii=False))
 sys.exit(1 if errs else 0)
 """.strip()
     cmd = f"python3 -c {shlex.quote(py_code)} {shlex.quote(spec_json)}"
-    res = await environment.exec(command=cmd, cwd="/app", timeout_sec=20)
+    try:
+        res = await environment.exec(command=cmd, cwd="/app", timeout_sec=20)
+    except Exception as exc:
+        # Infrastructure failure of the gate itself must not block or crash finish.
+        return True, f"(pre-finish check skipped: {type(exc).__name__}: {exc})"
     output = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
     return res.return_code == 0, truncate_text(output.strip(), 2500)
 
@@ -551,7 +567,10 @@ for p in py_files:
 print("\n\n".join(sections))
 """.strip()
     cmd = f"python3 -c {shlex.quote(py_code)}"
-    res = await environment.exec(command=cmd, cwd="/app", timeout_sec=15)
+    try:
+        res = await environment.exec(command=cmd, cwd="/app", timeout_sec=15)
+    except Exception as exc:
+        return f"(audit snapshot unavailable: {type(exc).__name__}: {exc})"
     return truncate_text((res.stdout or "").strip(), 14_000)
 
 

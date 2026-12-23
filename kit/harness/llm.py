@@ -13,9 +13,11 @@ import asyncio
 import json
 import os
 import random
+import time
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 from openai import (
     APIConnectionError,
     APITimeoutError,
@@ -30,6 +32,15 @@ from openai import (
 _MODEL_SEMAPHORES: dict[tuple[int, str], asyncio.Semaphore] = {}
 _MAX_INFLIGHT_PER_MODEL = int(os.environ.get("HARNESS_MAX_INFLIGHT_PER_MODEL", "2"))
 
+# Per-model default request timeouts (seconds). v-swift normally answers in 2-5s, so a stalled
+# gateway call is abandoned and retried sooner. Explicit `timeout=` on chat() overrides this.
+_MODEL_DEFAULT_TIMEOUTS: dict[str, float] = {"v-swift": 40.0}
+# Do not start (or retry) a call when less than this many seconds remain before `deadline`.
+_MIN_CALL_SEC = 8.0
+
+
+class LLMDeadlineExceeded(Exception):
+    """Raised when no time is left before the caller's deadline to start or retry a call."""
 
 def _get_semaphore(model_name: str) -> asyncio.Semaphore:
     loop_id = id(asyncio.get_running_loop())
@@ -81,7 +92,10 @@ class GatewayLLM:
         max_retries_internal: int = 4,
     ) -> None:
         self.models = models
+        self.timeout = timeout
         self.max_retries_internal = max_retries_internal
+        # Retry/error counters for observability (never contains secrets).
+        self.stats: dict[str, int] = {"calls": 0, "retries": 0, "rate_limit": 0, "server_error": 0, "timeout": 0, "connection": 0}
         # We manage retries explicitly with jitter outside the semaphore, so disable SDK retries.
         self._client = AsyncOpenAI(
             base_url=base_url,
@@ -115,9 +129,14 @@ class GatewayLLM:
         reasoning_effort: str | None = None,
         parallel_tool_calls: bool = True,
         timeout: float | None = None,
+        deadline: float | None = None,
     ) -> LLMResult:
+        """`deadline` is an absolute `time.monotonic()` value: each attempt's timeout is capped to
+        the time left, and no attempt/retry starts when less than `_MIN_CALL_SEC` remain
+        (raises `LLMDeadlineExceeded`)."""
         full_model = self.model_name(model)
         short = full_model.split("/")[-1]
+        base_timeout = float(timeout) if timeout is not None else _MODEL_DEFAULT_TIMEOUTS.get(short, self.timeout)
 
         kwargs: dict[str, Any] = {
             "model": full_model,
@@ -126,8 +145,6 @@ class GatewayLLM:
             "temperature": temperature,
             "stream": False,
         }
-        if timeout is not None:
-            kwargs["timeout"] = timeout
         if tools:
             kwargs["tools"] = tools
             if tool_choice is not None:
@@ -148,24 +165,55 @@ class GatewayLLM:
         last_err: Exception | None = None
 
         for attempt in range(self.max_retries_internal + 1):
+            call_timeout = base_timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < _MIN_CALL_SEC:
+                    raise LLMDeadlineExceeded(
+                        f"only {remaining:.1f}s left before deadline (attempt {attempt + 1})"
+                    ) from last_err
+                call_timeout = min(call_timeout, remaining)
+            kwargs["timeout"] = call_timeout
+            self.stats["calls"] += 1
             try:
-                async with sem:
-                    resp = await self._client.chat.completions.create(**kwargs)
+                # wait_for also bounds the time spent queued on the per-model semaphore.
+                resp = await asyncio.wait_for(self._create(sem, kwargs), timeout=call_timeout + 2.0)
                 return self._parse_response(resp, full_model)
             except BadRequestError:
                 # Context length or schema error — caller must handle (compact/fix), do not blind-retry.
                 raise
-            except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
+            except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError, asyncio.TimeoutError) as exc:
                 last_err = exc
+                if isinstance(exc, RateLimitError):
+                    self.stats["rate_limit"] += 1
+                elif isinstance(exc, InternalServerError):
+                    self.stats["server_error"] += 1
+                elif isinstance(exc, (APITimeoutError, asyncio.TimeoutError)):
+                    self.stats["timeout"] += 1
+                else:
+                    self.stats["connection"] += 1
+                if isinstance(exc, asyncio.TimeoutError):
+                    # Normalise to the SDK's timeout type so callers/Harbor see one exception family.
+                    exc = APITimeoutError(request=httpx.Request("POST", str(self._client.base_url)))
+                    last_err = exc
                 if attempt >= self.max_retries_internal:
                     # Let gateway exception bubble up so Harbor's --retry-include can handle it if needed.
-                    raise
+                    raise exc
                 base_delay = 3.0 * (2**attempt) if isinstance(exc, RateLimitError) else 2.0 * (2**attempt)
                 delay = min(15.0, base_delay + random.uniform(0.5, 2.5))
+                if deadline is not None and deadline - time.monotonic() - delay < _MIN_CALL_SEC:
+                    raise LLMDeadlineExceeded(
+                        f"no time left to retry after {type(exc).__name__}"
+                    ) from exc
+                self.stats["retries"] += 1
                 await asyncio.sleep(delay)
 
         assert last_err is not None
         raise last_err
+
+    async def _create(self, sem: asyncio.Semaphore, kwargs: dict[str, Any]) -> Any:
+        async with sem:
+            return await self._client.chat.completions.create(**kwargs)
 
     @staticmethod
     def _parse_response(resp: Any, full_model: str) -> LLMResult:

@@ -24,7 +24,7 @@ from openai import BadRequestError
 
 from . import __version__
 from .gui import GUI_TOOLS, execute_gui_action, execute_gui_screenshot
-from .llm import GatewayLLM, resolve_models
+from .llm import GatewayLLM, LLMDeadlineExceeded, resolve_models
 from .recon import ReconReport, run_recon
 from .tools import (
     CORE_TOOLS,
@@ -49,6 +49,7 @@ QUY TẮC BẮT BUỘC:
 6. **Xử lý ảnh & PDF:**
    - Nếu tệp PDF đã được trích sẵn văn bản đầy đủ ở mục `Auto-Recon` (KHÔNG có thẻ `[SCAN/ẢNH]`), KHÔNG gọi `read_image` đọc lại tốn thời gian.
    - Với mọi tệp ảnh `.png`/`.jpg` hoặc PDF có thẻ `[SCAN/ẢNH]` / cần kiểm tra con dấu, chữ ký: BẮT BUỘC dùng `read_image` để xem trực tiếp. Với bảng nhiều dòng hoặc chữ nhỏ (như hóa đơn), gọi thêm `read_image` kèm `crop` để phóng to kiểm chứng và dùng Python cộng kiểm tra lại!
+   - Mỗi ảnh/trang chỉ được đọc tối đa 4 lần: 1 lần toàn ảnh + tối đa 3 dải crop LỚN (ví dụ `[0,0,1000,400]`, `[0,350,1000,750]`, `[0,680,1000,1000]`). Chép ngay số liệu đọc được ra `/tmp/ocr_notes.txt` để không phải crop lại.
 7. **Tính toán chính xác & tránh bẫy quy chế:**
    - Mọi phép tính, đếm, cộng, lọc, chuyển mã, đối soát PHẢI viết thành file script `/tmp/solve.py` và chạy in kết quả kiểm chứng.
    - Đọc KỸ TỪNG CÂU trong quy chế/phụ lục: đặc biệt vế 2 của điều khoản chuyển kỳ/khóa sổ, phạm vi áp dụng, loại trừ (khách nội bộ, hàng tặng giá 0), quy tắc đồng hạng (tie-breaker), xác thực người gửi, và trạng thái hiệu lực.
@@ -168,7 +169,13 @@ class VNPTAgent(BaseAgent):
     TASK_BUDGET_SEC = 540.0
     WRAPUP_WARN_ELAPSED_SEC = 450.0
     HARD_BRAKE_ELAPSED_SEC = 470.0
-    AUDIT_MIN_REMAINING_SEC = 55.0
+    # Harbor kills the agent at 600s: stop voluntarily before that, and never let an LLM call
+    # (incl. retries) run past LLM_DEADLINE_ELAPSED_SEC.
+    HARD_STOP_ELAPSED_SEC = 565.0
+    LLM_DEADLINE_ELAPSED_SEC = 575.0
+    # Start the V-Pro audit only if at least this much time is left before HARD_STOP.
+    AUDIT_MIN_REMAINING_SEC = 60.0
+    MAX_READS_PER_IMAGE = 4
     COMPACT_TRIGGER_TOKENS = 26_000
     DEFAULT_MAX_IMAGES = 5
 
@@ -194,8 +201,12 @@ class VNPTAgent(BaseAgent):
         audit_effort: str,
         traj: TrajectoryWriter,
         context: AgentContext,
+        deadline: float | None = None,
     ) -> tuple[bool, str]:
-        snapshot = await collect_audit_snapshot(environment)
+        try:
+            snapshot = await collect_audit_snapshot(environment)
+        except Exception as exc:
+            snapshot = f"(snapshot unavailable: {type(exc).__name__}: {exc})"
         policy_block = recon.policy_summary_for_audit(max_chars=12_000)
 
         audit_user = (
@@ -217,6 +228,7 @@ class VNPTAgent(BaseAgent):
                 temperature=0.2,
                 reasoning_effort=audit_effort,
                 timeout=95.0,
+                deadline=deadline,
             )
         except Exception as exc:
             return True, f"(V Pro audit skipped due to {type(exc).__name__}: {exc})"
@@ -269,6 +281,7 @@ class VNPTAgent(BaseAgent):
         )
 
         start_ts = time.monotonic()
+        llm_deadline = start_ts + self.LLM_DEADLINE_ELAPSED_SEC
         recon = await run_recon(environment, instruction=instruction)
 
         gui_mode: str | None = None
@@ -341,30 +354,44 @@ class VNPTAgent(BaseAgent):
         gui_screen_ever_changed = False
         web_write_detected = False
         executed_py_scripts: set[str] = set()
+        image_read_counts: dict[tuple[str, int], int] = {}
         max_steps = self.MAX_STEPS_GUI if is_gui_task else self.MAX_STEPS
 
         try:
             for step_idx in range(max_steps):
                 elapsed = time.monotonic() - start_ts
                 rem_steps = max_steps - step_idx
+                if elapsed >= self.HARD_STOP_ELAPSED_SEC:
+                    # Leave before Harbor's 600s AgentTimeoutError; state already on disk/in apps is kept.
+                    traj.add_user_step(f"[HARNESS] hard stop at {elapsed:.0f}s (step {step_idx})")
+                    break
                 if elapsed >= self.HARD_BRAKE_ELAPSED_SEC:
-                    active_model = swift_model
-                    active_reasoning = None
+                    if is_gui_task:
+                        # v-swift cannot read the coordinate grid reliably: keep v-pro (low) on GUI tasks.
+                        active_model = pro_model
+                        active_reasoning = "low"
+                    else:
+                        active_model = swift_model
+                        active_reasoning = None
                     escalated_from_errors = False
                     if not hard_brake_triggered:
                         hard_brake_triggered = True
                         wrapup_nudged = True
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "PHANH CỨNG THỜI GIAN (đã qua 470s / tối đa 600s): Hệ thống đã ép chuyển sang v-swift "
-                                    "để chốt bài khẩn cấp. CẤM đọc/crop thêm ảnh (`read_image`) hay thăm dò thêm. "
-                                    "Hãy dùng dữ liệu hiện có để GHI NGAY `/app/output/` (nếu đề yêu cầu), "
-                                    "chốt thao tác DB/GUI còn lại rồi gọi `finish` NGAY LẬP TỨC."
-                                ),
-                            }
-                        )
+                        if is_gui_task:
+                            brake_msg = (
+                                "PHANH CỨNG THỜI GIAN (đã qua 470s / tối đa 600s, hệ thống sẽ tự dừng ở ~565s): "
+                                "CẤM thăm dò thêm (không mở tab/tài liệu mới, không `read_image`). "
+                                "Hãy điền nốt và BẤM LƯU/CHỐT các thao tác GUI còn lại theo dữ liệu đã có, "
+                                "ghi `/app/output/` (nếu đề yêu cầu) rồi gọi `finish` NGAY LẬP TỨC."
+                            )
+                        else:
+                            brake_msg = (
+                                "PHANH CỨNG THỜI GIAN (đã qua 470s / tối đa 600s): Hệ thống đã ép chuyển sang v-swift "
+                                "để chốt bài khẩn cấp. CẤM đọc/crop thêm ảnh (`read_image`) hay thăm dò thêm. "
+                                "Hãy dùng dữ liệu hiện có để GHI NGAY `/app/output/` (nếu đề yêu cầu), "
+                                "chốt thao tác DB/GUI còn lại rồi gọi `finish` NGAY LẬP TỨC."
+                            )
+                        messages.append({"role": "user", "content": brake_msg})
                 elif elapsed >= self.WRAPUP_WARN_ELAPSED_SEC and not wrapup_nudged:
                     wrapup_nudged = True
                     messages.append(
@@ -407,15 +434,23 @@ class VNPTAgent(BaseAgent):
                         max_tokens=step_max_tokens,
                         temperature=0.2,
                         reasoning_effort=active_reasoning if active_model == pro_model else None,
+                        deadline=llm_deadline,
                     )
+                except LLMDeadlineExceeded as exc:
+                    traj.add_user_step(f"[HARNESS] stopped: LLM deadline reached ({exc})")
+                    break
                 except BadRequestError as exc:
                     err_low = str(exc).lower()
-                    if any(k in err_low for k in ("context", "length", "token", "maximum")):
-                        _compact_history_chunked(messages, keep_recent_msgs=4)
-                        _prune_old_images(messages, max_images=1)
-                        active_model = flash_model
-                        active_reasoning = None
-                        escalated_from_errors = False
+                    if not any(k in err_low for k in ("context", "length", "token", "maximum")):
+                        # Non-recoverable request error: stop cleanly instead of crashing the trial.
+                        traj.add_user_step(f"[HARNESS] stopped after BadRequestError: {str(exc)[:300]}")
+                        break
+                    _compact_history_chunked(messages, keep_recent_msgs=4)
+                    _prune_old_images(messages, max_images=1)
+                    active_model = flash_model
+                    active_reasoning = None
+                    escalated_from_errors = False
+                    try:
                         res = await llm.chat(
                             model=active_model,
                             messages=messages,
@@ -423,9 +458,12 @@ class VNPTAgent(BaseAgent):
                             tool_choice="auto",
                             max_tokens=8192,
                             temperature=0.2,
+                            deadline=llm_deadline,
                         )
-                    else:
-                        raise
+                    except (LLMDeadlineExceeded, BadRequestError) as exc2:
+                        # Context still too large even after compaction, or out of time: stop cleanly.
+                        traj.add_user_step(f"[HARNESS] stopped after fallback failure: {type(exc2).__name__}: {str(exc2)[:300]}")
+                        break
 
                 total_exec_steps += 1
                 if active_model == pro_model:
@@ -511,183 +549,216 @@ class VNPTAgent(BaseAgent):
                         }
                     )
 
-                    if parse_err is not None:
-                        tool_out = f"ERROR: {parse_err}"
-                        step_had_error = True
-                    elif hard_brake_triggered and name in ("read_image", "consult_pro"):
-                        tool_out = (
-                            "BLOCKED BY 470s HARD BRAKE: Cấm đọc/crop thêm ảnh hoặc gọi consult_pro sau giây 470. "
-                            "Hãy ghi ngay kết quả vào /app/output/ (nếu đề yêu cầu), chốt thao tác DB/GUI rồi gọi `finish` NGAY!"
-                        )
-                    elif name == "run_shell":
-                        cmd = str(args.get("command", ""))
-                        tsec = int(args.get("timeout_sec", 60) or 60)
-                        tool_out = await exec_shell(environment, cmd, timeout_sec=tsec)
-                        if tool_out.startswith("exit_code: 0"):
-                            is_direct_write, py_paths = detect_shell_web_write(cmd)
-                            if is_direct_write:
-                                web_write_detected = True
-                            executed_py_scripts.update(py_paths)
-                        elif tool_out.startswith("exit_code: "):
+                    try:
+                        if parse_err is not None:
+                            tool_out = f"ERROR: {parse_err}"
                             step_had_error = True
-                    elif name == "read_image":
-                        img_path = str(args.get("path", ""))
-                        page = int(args.get("page", 1) or 1)
-                        crop = args.get("crop")
-                        max_dim = int(args.get("max_dim", 1400) or 1400)
-                        desc, data_url = await read_container_image(
-                            environment, img_path, page=page, crop=crop, max_dim=max_dim
-                        )
-                        tool_out = desc
-                        if data_url:
-                            pending_image_msgs.append(
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": f"Ảnh từ `read_image({img_path}, page={page}, crop={crop})`:"},
-                                        {"type": "image_url", "image_url": {"url": data_url}},
-                                    ],
-                                }
+                        elif hard_brake_triggered and name in ("read_image", "consult_pro"):
+                            tool_out = (
+                                "BLOCKED BY 470s HARD BRAKE: Cấm đọc/crop thêm ảnh hoặc gọi consult_pro sau giây 470. "
+                                "Hãy ghi ngay kết quả vào /app/output/ (nếu đề yêu cầu), chốt thao tác DB/GUI rồi gọi `finish` NGAY!"
                             )
-                        else:
-                            step_had_error = True
-                    elif name == "gui_screenshot" and gui_mode is not None:
-                        draw_grid = bool(args.get("draw_grid", True))
-                        crop_px = args.get("crop_pixels")
-                        desc, data_url, meta = await execute_gui_screenshot(
-                            environment, mode=gui_mode, draw_grid=draw_grid, crop_pixels=crop_px
-                        )
-                        if initial_gui_hash and meta.get("raw_sha256") and meta["raw_sha256"] != initial_gui_hash:
-                            gui_screen_ever_changed = True
-                        tool_out = desc
-                        if data_url:
-                            pending_image_msgs.append(
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": f"Ảnh màn hình từ `gui_screenshot(crop_pixels={crop_px})`:"},
-                                        {"type": "image_url", "image_url": {"url": data_url}},
-                                    ],
-                                }
-                            )
-                        else:
-                            step_had_error = True
-                    elif name == "gui_action" and gui_mode is not None:
-                        desc, data_url, meta = await execute_gui_action(
-                            environment, mode=gui_mode, args=args
-                        )
-                        if initial_gui_hash and meta.get("after_hash") and meta["after_hash"] != initial_gui_hash:
-                            gui_screen_ever_changed = True
-                        if meta.get("screen_changed") is True:
-                            gui_screen_ever_changed = True
-                            gui_no_change_streak = 0
-                            step_gui_screen_changed = True
-                        elif meta.get("screen_changed") is False:
-                            gui_no_change_streak += 1
-                            desc = f"{desc}\n[LƯU Ý: Màn hình KHÔNG thay đổi sau thao tác GUI vừa rồi.]"
-                        tool_out = desc
-                        if desc.startswith("ERROR"):
-                            step_had_error = True
-                        if data_url:
-                            pending_image_msgs.append(
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": f"Màn hình sau `{desc.splitlines()[0][:120]}`:"},
-                                        {"type": "image_url", "image_url": {"url": data_url}},
-                                    ],
-                                }
-                            )
-                    elif name == "consult_pro":
-                        q = str(args.get("question", ""))
-                        ctx = str(args.get("context", ""))
-                        consult_msgs = [
-                            {
-                                "role": "system",
-                                "content": "Bạn là chuyên gia phân tích quy chế & lập trình chính xác. Trả lời ngắn gọn, chỉ rõ mọi edge-case.",
-                            },
-                            {"role": "user", "content": truncate_text(f"{q}\n\nNgữ cảnh:\n{ctx}", 20_000)},
-                        ]
-                        pro_res = await llm.chat(
-                            model=pro_model,
-                            messages=consult_msgs,
-                            max_tokens=14336,
-                            temperature=0.2,
-                            reasoning_effort="medium",
-                            timeout=90.0,
-                        )
-                        context.n_input_tokens = (context.n_input_tokens or 0) + pro_res.prompt_tokens
-                        context.n_output_tokens = (context.n_output_tokens or 0) + pro_res.completion_tokens
-                        context.n_cache_tokens = (context.n_cache_tokens or 0) + pro_res.cached_tokens
-                        tool_out = truncate_text(pro_res.content or "(empty response)", 6000)
-                        traj.add_agent_step(
-                            model_name=pro_res.model,
-                            response_id=pro_res.response_id,
-                            message=f"[CONSULT_PRO]\n{pro_res.content or ''}",
-                            reasoning_content=pro_res.reasoning_content,
-                            prompt_tokens=pro_res.prompt_tokens,
-                            completion_tokens=pro_res.completion_tokens,
-                            cached_tokens=pro_res.cached_tokens,
-                        )
-                    elif name == "finish":
-                        ok, check_msg = await run_prefinish_check(
-                            environment,
-                            recon.input_hashes,
-                            instruction=instruction,
-                            is_gui_task=is_gui_task,
-                            has_web_services=has_web_services,
-                            gui_screen_changed=gui_screen_ever_changed if is_gui_task else None,
-                            web_write_detected=web_write_detected,
-                            executed_py_scripts=sorted(executed_py_scripts),
-                        )
-                        rem_now = self.TASK_BUDGET_SEC - (time.monotonic() - start_ts)
-                        if not ok:
-                            if not prefinish_rejected_once and rem_now > 45:
-                                prefinish_rejected_once = True
-                                tool_out = (
-                                    f"FINISH REJECTED — kiểm tra kỹ thuật chưa đạt:\n{check_msg}\n"
-                                    "Hãy khắc phục ngay rồi gọi `finish` lại."
+                        elif name == "run_shell":
+                            cmd = str(args.get("command", ""))
+                            tsec = int(args.get("timeout_sec", 60) or 60)
+                            tool_out = await exec_shell(environment, cmd, timeout_sec=tsec)
+                            if tool_out.startswith("exit_code: 0\n") or tool_out == "exit_code: 0":
+                                is_direct_write, py_paths = detect_shell_web_write(cmd)
+                                if is_direct_write:
+                                    web_write_detected = True
+                                executed_py_scripts.update(py_paths)
+                            else:
+                                # Non-zero exit, exec exception or timeout all count toward escalation.
+                                step_had_error = True
+                        elif name == "read_image":
+                            img_path = str(args.get("path", "")).strip()
+                            page = int(args.get("page", 1) or 1)
+                            crop = args.get("crop")
+                            max_dim = int(args.get("max_dim", 1400) or 1400)
+                            img_key = (img_path, page)
+                            if image_read_counts.get(img_key, 0) >= self.MAX_READS_PER_IMAGE:
+                                desc, data_url = (
+                                    f"BLOCKED: Đã đọc/crop `{img_path}` (trang {page}) đủ {self.MAX_READS_PER_IMAGE} lần. "
+                                    "Không cắt lặp thêm nữa! Hãy dùng số liệu đã đọc (ghi ra /tmp/ocr_notes.txt nếu cần) "
+                                    "để đối chiếu, thực hiện thao tác web/DB và ghi /app/output/.",
+                                    None,
                                 )
                             else:
-                                tool_out = f"ACCEPTED (with warnings):\n{check_msg}"
-                                should_stop = True
-                        elif (
-                            not pro_audited_once
-                            and not hard_brake_triggered
-                            and rem_now >= self.AUDIT_MIN_REMAINING_SEC
-                        ):
-                            pro_audited_once = True
-                            audit_effort = "low"
-                            audit_ok, audit_text = await self._run_pro_audit(
-                                llm=llm,
-                                pro_model=pro_model,
+                                desc, data_url = await read_container_image(
+                                    environment, img_path, page=page, crop=crop, max_dim=max_dim
+                                )
+                                if data_url:
+                                    image_read_counts[img_key] = image_read_counts.get(img_key, 0) + 1
+                                    left = self.MAX_READS_PER_IMAGE - image_read_counts[img_key]
+                                    desc += f" (Còn {left} lượt đọc/crop cho ảnh/trang này.)"
+                            tool_out = desc
+                            if data_url:
+                                pending_image_msgs.append(
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            {"type": "text", "text": f"Ảnh từ `read_image({img_path}, page={page}, crop={crop})`:"},
+                                            {"type": "image_url", "image_url": {"url": data_url}},
+                                        ],
+                                    }
+                                )
+                            else:
+                                step_had_error = True
+                        elif name == "gui_screenshot" and gui_mode is not None:
+                            draw_grid = bool(args.get("draw_grid", True))
+                            crop_px = args.get("crop_pixels")
+                            desc, data_url, meta = await execute_gui_screenshot(
+                                environment, mode=gui_mode, draw_grid=draw_grid, crop_pixels=crop_px
+                            )
+                            if initial_gui_hash and meta.get("raw_sha256") and meta["raw_sha256"] != initial_gui_hash:
+                                gui_screen_ever_changed = True
+                            tool_out = desc
+                            if data_url:
+                                pending_image_msgs.append(
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            {"type": "text", "text": f"Ảnh màn hình từ `gui_screenshot(crop_pixels={crop_px})`:"},
+                                            {"type": "image_url", "image_url": {"url": data_url}},
+                                        ],
+                                    }
+                                )
+                            else:
+                                step_had_error = True
+                        elif name == "gui_action" and gui_mode is not None:
+                            desc, data_url, meta = await execute_gui_action(
+                                environment, mode=gui_mode, args=args
+                            )
+                            if initial_gui_hash and meta.get("after_hash") and meta["after_hash"] != initial_gui_hash:
+                                gui_screen_ever_changed = True
+                            if meta.get("screen_changed") is True:
+                                gui_screen_ever_changed = True
+                                gui_no_change_streak = 0
+                                step_gui_screen_changed = True
+                            elif meta.get("screen_changed") is False:
+                                gui_no_change_streak += 1
+                                desc = f"{desc}\n[LƯU Ý: Màn hình KHÔNG thay đổi sau thao tác GUI vừa rồi.]"
+                            tool_out = desc
+                            if desc.startswith("ERROR"):
+                                step_had_error = True
+                            if data_url:
+                                pending_image_msgs.append(
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            {"type": "text", "text": f"Màn hình sau `{desc.splitlines()[0][:120]}`:"},
+                                            {"type": "image_url", "image_url": {"url": data_url}},
+                                        ],
+                                    }
+                                )
+                        elif name == "consult_pro":
+                            q = str(args.get("question", ""))
+                            ctx = str(args.get("context", ""))
+                            consult_msgs = [
+                                {
+                                    "role": "system",
+                                    "content": "Bạn là chuyên gia phân tích quy chế & lập trình chính xác. Trả lời ngắn gọn, chỉ rõ mọi edge-case.",
+                                },
+                                {"role": "user", "content": truncate_text(f"{q}\n\nNgữ cảnh:\n{ctx}", 20_000)},
+                            ]
+                            try:
+                                pro_res = await llm.chat(
+                                    model=pro_model,
+                                    messages=consult_msgs,
+                                    max_tokens=14336,
+                                    temperature=0.2,
+                                    reasoning_effort="medium",
+                                    timeout=90.0,
+                                    # Leave time for the agent to act on the answer and finish.
+                                    deadline=min(llm_deadline, start_ts + self.HARD_STOP_ELAPSED_SEC - 60.0),
+                                )
+                            except Exception as exc:
+                                pro_res = None
+                                tool_out = (
+                                    f"ERROR consult_pro không khả dụng ({type(exc).__name__}). "
+                                    "Hãy tự kiểm tra edge-case bằng script /tmp/solve.py và tiếp tục."
+                                )
+                            if pro_res is not None:
+                                context.n_input_tokens = (context.n_input_tokens or 0) + pro_res.prompt_tokens
+                                context.n_output_tokens = (context.n_output_tokens or 0) + pro_res.completion_tokens
+                                context.n_cache_tokens = (context.n_cache_tokens or 0) + pro_res.cached_tokens
+                                tool_out = truncate_text(pro_res.content or "(empty response)", 6000)
+                                traj.add_agent_step(
+                                    model_name=pro_res.model,
+                                    response_id=pro_res.response_id,
+                                    message=f"[CONSULT_PRO]\n{pro_res.content or ''}",
+                                    reasoning_content=pro_res.reasoning_content,
+                                    prompt_tokens=pro_res.prompt_tokens,
+                                    completion_tokens=pro_res.completion_tokens,
+                                    cached_tokens=pro_res.cached_tokens,
+                                )
+                        elif name == "finish":
+                            ok, check_msg = await run_prefinish_check(
+                                environment,
+                                recon.input_hashes,
                                 instruction=instruction,
-                                recon=recon,
-                                environment=environment,
-                                finish_summary=str(args.get("summary", "")),
-                                audit_effort=audit_effort,
-                                traj=traj,
-                                context=context,
+                                is_gui_task=is_gui_task,
+                                has_web_services=has_web_services,
+                                gui_screen_changed=gui_screen_ever_changed if is_gui_task else None,
+                                web_write_detected=web_write_detected,
+                                executed_py_scripts=sorted(executed_py_scripts),
                             )
-                            if audit_ok:
-                                tool_out = f"ACCEPTED. Pre-finish OK & V-Pro Audit PASSED:\n{check_msg}"
-                                should_stop = True
-                            else:
-                                if not hard_brake_triggered:
-                                    active_model = pro_model
-                                    active_reasoning = "low"
-                                    escalated_by_audit = True
-                                    escalated_from_errors = False
-                                tool_out = (
-                                    "FINISH REJECTED BY INDEPENDENT AUDIT — Phát hiện lỗi cần sửa trước khi kết thúc:\n"
-                                    f"{audit_text}\n\n"
-                                    "Hãy sửa triệt để các lỗi trên, kiểm tra lại rồi gọi `finish`."
+                            rem_now = self.TASK_BUDGET_SEC - (time.monotonic() - start_ts)
+                            if not ok:
+                                if not prefinish_rejected_once and rem_now > 45:
+                                    prefinish_rejected_once = True
+                                    tool_out = (
+                                        f"FINISH REJECTED — kiểm tra kỹ thuật chưa đạt:\n{check_msg}\n"
+                                        "Hãy khắc phục ngay rồi gọi `finish` lại."
+                                    )
+                                else:
+                                    tool_out = f"ACCEPTED (with warnings):\n{check_msg}"
+                                    should_stop = True
+                            elif (
+                                not pro_audited_once
+                                and not hard_brake_triggered
+                                and (self.HARD_STOP_ELAPSED_SEC - (time.monotonic() - start_ts))
+                                >= self.AUDIT_MIN_REMAINING_SEC
+                            ):
+                                pro_audited_once = True
+                                audit_effort = "low"
+                                audit_ok, audit_text = await self._run_pro_audit(
+                                    llm=llm,
+                                    pro_model=pro_model,
+                                    instruction=instruction,
+                                    recon=recon,
+                                    environment=environment,
+                                    finish_summary=str(args.get("summary", "")),
+                                    audit_effort=audit_effort,
+                                    traj=traj,
+                                    context=context,
+                                    # Keep ~15s after the audit so the agent can still react/stop cleanly.
+                                    deadline=min(llm_deadline, start_ts + self.HARD_STOP_ELAPSED_SEC - 15.0),
                                 )
+                                if audit_ok:
+                                    tool_out = f"ACCEPTED. Pre-finish OK & V-Pro Audit PASSED:\n{check_msg}"
+                                    should_stop = True
+                                else:
+                                    if not hard_brake_triggered:
+                                        active_model = pro_model
+                                        active_reasoning = "low"
+                                        escalated_by_audit = True
+                                        escalated_from_errors = False
+                                    tool_out = (
+                                        "FINISH REJECTED BY INDEPENDENT AUDIT — Phát hiện lỗi cần sửa trước khi kết thúc:\n"
+                                        f"{audit_text}\n\n"
+                                        "Hãy sửa triệt để các lỗi trên, kiểm tra lại rồi gọi `finish`."
+                                    )
+                            else:
+                                tool_out = f"ACCEPTED. Pre-finish check:\n{check_msg}"
+                                should_stop = True
                         else:
-                            tool_out = f"ACCEPTED. Pre-finish check:\n{check_msg}"
-                            should_stop = True
-                    else:
-                        tool_out = f"ERROR: Unknown tool '{name}'."
+                            tool_out = f"ERROR: Unknown tool '{name}'."
+                            step_had_error = True
+
+                    except Exception as exc:
+                        # A malformed argument (e.g. non-integer `page`) must not crash the whole trial.
+                        tool_out = f"ERROR: tool `{name}` failed: {type(exc).__name__}: {exc}"
                         step_had_error = True
 
                     messages.append(
@@ -778,4 +849,8 @@ class VNPTAgent(BaseAgent):
                 if should_stop:
                     break
         finally:
+            try:
+                traj.add_user_step(f"[HARNESS] llm_stats={json.dumps(llm.stats)}")
+            except Exception:
+                pass
             await llm.close()
