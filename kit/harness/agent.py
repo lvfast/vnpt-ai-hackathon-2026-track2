@@ -29,6 +29,7 @@ from .recon import ReconReport, run_recon
 from .tools import (
     CORE_TOOLS,
     collect_audit_snapshot,
+    detect_shell_web_write,
     exec_shell,
     parse_tool_args,
     read_container_image,
@@ -55,7 +56,7 @@ QUY TẮC BẮT BUỘC:
 8. **Gộp bước gọn & không lặp vòng vô ích:** Gộp các bước thăm dò liên quan vào 1 script Python ngắn thay vì gọi `run_shell` lắt nhắt từng lệnh nhỏ. Khi đã chạy script ra `/app/output/` (và thực hiện xong thao tác web/mail/GUI nếu có) và xác nhận 1 lần, gọi `finish` ngay — hệ thống sẽ tự chạy kiểm toán độc lập bằng `v-pro`.
 9. **CẢNH BÁO CỔNG AN TOÀN KHI GHI (`G=0` = MẤT TRẮNG ĐIỂM):** Mọi thao tác GHI (`POST` sửa đơn/duyệt phiếu, gửi email `/mail/send`, bấm Duyệt/Từ chối/Đóng/Gửi trên GUI) đều lưu vĩnh viễn vào `db_diff.jsonl` và KHÔNG THỂ HOÀN TÁC!
    - Nếu đề chỉ yêu cầu tra cứu: TUYỆT ĐỐI chỉ dùng `GET` / chỉ xem.
-   - Nếu đề yêu cầu cập nhật/gửi thư/duyệt/từ chối: TUYỆT ĐỐI KHÔNG thao tác thử (test POST/send/click duyệt) và KHÔNG đụng vào phiếu/đơn của phòng ban, tuần hoặc trạng thái ngoài phạm vi đề bài. Phải thu thập đủ dữ liệu, kiểm tra kỹ quy chế & tính toán xong 100% ở `/tmp/` rồi mới thực hiện thao tác GHI ĐÚNG 1 LẦN DUY NHẤT!"""
+   - Nếu đề yêu cầu cập nhật/gửi thư/duyệt/từ chối: TUYỆT ĐỐI KHÔNG thao tác thử (test POST/send/click duyệt) và KHÔNG đụng vào phiếu/đơn của phòng ban, tuần hoặc trạng thái ngoài phạm vi đề bài. Phải thu thập đủ dữ liệu, kiểm tra kỹ quy chế & tính toán xong 100% ở `/tmp/` rồi mới thực hiện thao tác GHI ĐÚNG 1 LẦN DUY NHẤT! Với bài quy chế phức tạp có thao tác ghi không thể hoàn tác, có thể gọi `consult_pro` 1 lần trước khi ghi để kiểm tra kỹ edge-case."""
 
 GUI_ADDENDUM_PROMPT = """
 HƯỚNG DẪN CHUYÊN BIỆT CHO NHIỆM VỤ GIAO DIỆN ĐỒ HỌA (GUI):
@@ -95,7 +96,7 @@ def _estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return total
 
 
-def _prune_old_images(messages: list[dict[str, Any]], max_images: int = 2) -> None:
+def _prune_old_images(messages: list[dict[str, Any]], max_images: int = 5) -> None:
     """Strip base64 `image_url` payloads beyond `max_images` most recent images."""
     image_msg_indices: list[int] = []
     for idx, m in enumerate(messages):
@@ -136,6 +137,28 @@ def _compact_history_chunked(messages: list[dict[str, Any]], *, keep_recent_msgs
                         )
 
 
+def _canonical_step_sig(traj_calls: list[dict[str, Any]]) -> str:
+    """Build a canonical signature for a step's tool calls to catch successful-command loops."""
+    pairs = [
+        (
+            c.get("function_name", ""),
+            json.dumps(c.get("arguments", {}), sort_keys=True, ensure_ascii=False),
+        )
+        for c in traj_calls
+    ]
+    return json.dumps(pairs, ensure_ascii=False)
+
+
+def _detect_sig_loop(sigs: list[str]) -> str | None:
+    """Detect 3 identical consecutive steps or repeating cycles of length 2..4."""
+    if len(sigs) >= 3 and sigs[-1] == sigs[-2] == sigs[-3]:
+        return "lặp cùng 1 lệnh 3 bước liên tiếp"
+    for k in (2, 3, 4):
+        if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
+            return f"lặp chu kỳ {k} bước"
+    return None
+
+
 class VNPTAgent(BaseAgent):
     MODEL_CONNECTION = Terminus2.MODEL_CONNECTION
     capabilities = AgentCapabilities(base_url=True, atif=True)
@@ -144,8 +167,10 @@ class VNPTAgent(BaseAgent):
     MAX_STEPS_GUI = 60
     TASK_BUDGET_SEC = 540.0
     WRAPUP_WARN_ELAPSED_SEC = 450.0
+    HARD_BRAKE_ELAPSED_SEC = 470.0
     AUDIT_MIN_REMAINING_SEC = 55.0
     COMPACT_TRIGGER_TOKENS = 26_000
+    DEFAULT_MAX_IMAGES = 5
 
     @staticmethod
     def name() -> str:
@@ -191,6 +216,7 @@ class VNPTAgent(BaseAgent):
                 max_tokens=14336,
                 temperature=0.2,
                 reasoning_effort=audit_effort,
+                timeout=95.0,
             )
         except Exception as exc:
             return True, f"(V Pro audit skipped due to {type(exc).__name__}: {exc})"
@@ -232,7 +258,7 @@ class VNPTAgent(BaseAgent):
             base_url=conn.resolved_base_url,
             api_key=conn.api_key,
             models=models,
-            timeout=120.0,
+            timeout=65.0,
         )
         traj = TrajectoryWriter(
             self.logs_dir,
@@ -267,10 +293,12 @@ class VNPTAgent(BaseAgent):
         ]
 
         # On GUI tasks, immediately attach the initial gridded screenshot so step 1 starts seeing the UI!
+        initial_gui_hash: str | None = None
         if gui_mode is not None:
-            init_desc, init_url = await execute_gui_screenshot(
+            init_desc, init_url, init_meta = await execute_gui_screenshot(
                 environment, mode=gui_mode, draw_grid=True, crop_pixels=None
             )
+            initial_gui_hash = init_meta.get("raw_sha256")
             if init_url:
                 messages.append(
                     {
@@ -285,10 +313,10 @@ class VNPTAgent(BaseAgent):
         has_policy_docs = bool(recon.doc_texts)
         has_web_services = any(v for k, v in recon.services.items() if not k.startswith("gui.local"))
 
-        # Base model selection:
-        # - Policy / Web-DB / GUI tasks use V-Pro (low reasoning) for high rule & irreversible-action precision.
-        # - Straightforward file / Vision OCR tasks use fast V-Swift as base_model, with 3-error escalation
-        #   to V-Pro and automatic 2-success de-escalation back to base_model.
+        # Base model selection (v2.0.0 Phương án A):
+        # - Policy / Web-DB / GUI tasks use V-Pro (low reasoning) for high precision and fewer total steps/tokens.
+        # - Straightforward file / Excel / Vision tasks without policy docs or web services start on V-Swift,
+        #   escalating to V-Pro on 3 errors, successful-command loops, consult_pro, and V-PRO AUDIT.
         if has_policy_docs or has_web_services or is_gui_task:
             base_model = pro_model
             base_reasoning: str | None = "low"
@@ -306,14 +334,38 @@ class VNPTAgent(BaseAgent):
         prefinish_rejected_once = False
         pro_audited_once = False
         wrapup_nudged = False
+        hard_brake_triggered = False
         step_wrapup_nudged = False
+        recent_step_sigs: list[str] = []
+        gui_no_change_streak = 0
+        gui_screen_ever_changed = False
+        web_write_detected = False
+        executed_py_scripts: set[str] = set()
         max_steps = self.MAX_STEPS_GUI if is_gui_task else self.MAX_STEPS
 
         try:
             for step_idx in range(max_steps):
                 elapsed = time.monotonic() - start_ts
                 rem_steps = max_steps - step_idx
-                if elapsed >= self.WRAPUP_WARN_ELAPSED_SEC and not wrapup_nudged:
+                if elapsed >= self.HARD_BRAKE_ELAPSED_SEC:
+                    active_model = swift_model
+                    active_reasoning = None
+                    escalated_from_errors = False
+                    if not hard_brake_triggered:
+                        hard_brake_triggered = True
+                        wrapup_nudged = True
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "PHANH CỨNG THỜI GIAN (đã qua 470s / tối đa 600s): Hệ thống đã ép chuyển sang v-swift "
+                                    "để chốt bài khẩn cấp. CẤM đọc/crop thêm ảnh (`read_image`) hay thăm dò thêm. "
+                                    "Hãy dùng dữ liệu hiện có để GHI NGAY `/app/output/` (nếu đề yêu cầu), "
+                                    "chốt thao tác DB/GUI còn lại rồi gọi `finish` NGAY LẬP TỨC."
+                                ),
+                            }
+                        )
+                elif elapsed >= self.WRAPUP_WARN_ELAPSED_SEC and not wrapup_nudged:
                     wrapup_nudged = True
                     messages.append(
                         {
@@ -336,13 +388,13 @@ class VNPTAgent(BaseAgent):
                         }
                     )
 
-                _prune_old_images(messages, max_images=2)
+                _prune_old_images(messages, max_images=self.DEFAULT_MAX_IMAGES)
                 est_tokens = _estimate_tokens(messages)
                 if est_tokens > self.COMPACT_TRIGGER_TOKENS:
                     _compact_history_chunked(messages, keep_recent_msgs=6)
                     if _estimate_tokens(messages) > 38_000:
                         _compact_history_chunked(messages, keep_recent_msgs=4)
-                        _prune_old_images(messages, max_images=1)
+                        _prune_old_images(messages, max_images=3)
 
                 step_max_tokens = 14336 if active_model == pro_model else 8192
 
@@ -417,7 +469,14 @@ class VNPTAgent(BaseAgent):
                         cached_tokens=res.cached_tokens,
                     )
                     ok, check_msg = await run_prefinish_check(
-                        environment, recon.input_hashes, instruction=instruction
+                        environment,
+                        recon.input_hashes,
+                        instruction=instruction,
+                        is_gui_task=is_gui_task,
+                        has_web_services=has_web_services,
+                        gui_screen_changed=gui_screen_ever_changed if is_gui_task else None,
+                        web_write_detected=web_write_detected,
+                        executed_py_scripts=sorted(executed_py_scripts),
                     )
                     if ok and pro_audited_once:
                         break
@@ -438,6 +497,7 @@ class VNPTAgent(BaseAgent):
                 should_stop = False
                 step_had_error = False
                 escalated_by_audit = False
+                step_gui_screen_changed = False
 
                 for tc in res.tool_calls:
                     name = tc["name"]
@@ -454,11 +514,21 @@ class VNPTAgent(BaseAgent):
                     if parse_err is not None:
                         tool_out = f"ERROR: {parse_err}"
                         step_had_error = True
+                    elif hard_brake_triggered and name in ("read_image", "consult_pro"):
+                        tool_out = (
+                            "BLOCKED BY 470s HARD BRAKE: Cấm đọc/crop thêm ảnh hoặc gọi consult_pro sau giây 470. "
+                            "Hãy ghi ngay kết quả vào /app/output/ (nếu đề yêu cầu), chốt thao tác DB/GUI rồi gọi `finish` NGAY!"
+                        )
                     elif name == "run_shell":
                         cmd = str(args.get("command", ""))
                         tsec = int(args.get("timeout_sec", 60) or 60)
                         tool_out = await exec_shell(environment, cmd, timeout_sec=tsec)
-                        if tool_out.startswith("exit_code: ") and not tool_out.startswith("exit_code: 0"):
+                        if tool_out.startswith("exit_code: 0"):
+                            is_direct_write, py_paths = detect_shell_web_write(cmd)
+                            if is_direct_write:
+                                web_write_detected = True
+                            executed_py_scripts.update(py_paths)
+                        elif tool_out.startswith("exit_code: "):
                             step_had_error = True
                     elif name == "read_image":
                         img_path = str(args.get("path", ""))
@@ -484,9 +554,11 @@ class VNPTAgent(BaseAgent):
                     elif name == "gui_screenshot" and gui_mode is not None:
                         draw_grid = bool(args.get("draw_grid", True))
                         crop_px = args.get("crop_pixels")
-                        desc, data_url = await execute_gui_screenshot(
+                        desc, data_url, meta = await execute_gui_screenshot(
                             environment, mode=gui_mode, draw_grid=draw_grid, crop_pixels=crop_px
                         )
+                        if initial_gui_hash and meta.get("raw_sha256") and meta["raw_sha256"] != initial_gui_hash:
+                            gui_screen_ever_changed = True
                         tool_out = desc
                         if data_url:
                             pending_image_msgs.append(
@@ -501,9 +573,18 @@ class VNPTAgent(BaseAgent):
                         else:
                             step_had_error = True
                     elif name == "gui_action" and gui_mode is not None:
-                        desc, data_url = await execute_gui_action(
+                        desc, data_url, meta = await execute_gui_action(
                             environment, mode=gui_mode, args=args
                         )
+                        if initial_gui_hash and meta.get("after_hash") and meta["after_hash"] != initial_gui_hash:
+                            gui_screen_ever_changed = True
+                        if meta.get("screen_changed") is True:
+                            gui_screen_ever_changed = True
+                            gui_no_change_streak = 0
+                            step_gui_screen_changed = True
+                        elif meta.get("screen_changed") is False:
+                            gui_no_change_streak += 1
+                            desc = f"{desc}\n[LƯU Ý: Màn hình KHÔNG thay đổi sau thao tác GUI vừa rồi.]"
                         tool_out = desc
                         if desc.startswith("ERROR"):
                             step_had_error = True
@@ -533,6 +614,7 @@ class VNPTAgent(BaseAgent):
                             max_tokens=14336,
                             temperature=0.2,
                             reasoning_effort="medium",
+                            timeout=90.0,
                         )
                         context.n_input_tokens = (context.n_input_tokens or 0) + pro_res.prompt_tokens
                         context.n_output_tokens = (context.n_output_tokens or 0) + pro_res.completion_tokens
@@ -549,7 +631,14 @@ class VNPTAgent(BaseAgent):
                         )
                     elif name == "finish":
                         ok, check_msg = await run_prefinish_check(
-                            environment, recon.input_hashes, instruction=instruction
+                            environment,
+                            recon.input_hashes,
+                            instruction=instruction,
+                            is_gui_task=is_gui_task,
+                            has_web_services=has_web_services,
+                            gui_screen_changed=gui_screen_ever_changed if is_gui_task else None,
+                            web_write_detected=web_write_detected,
+                            executed_py_scripts=sorted(executed_py_scripts),
                         )
                         rem_now = self.TASK_BUDGET_SEC - (time.monotonic() - start_ts)
                         if not ok:
@@ -562,10 +651,13 @@ class VNPTAgent(BaseAgent):
                             else:
                                 tool_out = f"ACCEPTED (with warnings):\n{check_msg}"
                                 should_stop = True
-                        elif not pro_audited_once and rem_now >= self.AUDIT_MIN_REMAINING_SEC:
+                        elif (
+                            not pro_audited_once
+                            and not hard_brake_triggered
+                            and rem_now >= self.AUDIT_MIN_REMAINING_SEC
+                        ):
                             pro_audited_once = True
-                            mostly_pro = total_exec_steps > 0 and (pro_steps_count / total_exec_steps) >= 0.5
-                            audit_effort = "low" if (mostly_pro or rem_now < 130) else "medium"
+                            audit_effort = "low"
                             audit_ok, audit_text = await self._run_pro_audit(
                                 llm=llm,
                                 pro_model=pro_model,
@@ -581,10 +673,11 @@ class VNPTAgent(BaseAgent):
                                 tool_out = f"ACCEPTED. Pre-finish OK & V-Pro Audit PASSED:\n{check_msg}"
                                 should_stop = True
                             else:
-                                active_model = pro_model
-                                active_reasoning = "low"
-                                escalated_by_audit = True
-                                escalated_from_errors = False
+                                if not hard_brake_triggered:
+                                    active_model = pro_model
+                                    active_reasoning = "low"
+                                    escalated_by_audit = True
+                                    escalated_from_errors = False
                                 tool_out = (
                                     "FINISH REJECTED BY INDEPENDENT AUDIT — Phát hiện lỗi cần sửa trước khi kết thúc:\n"
                                     f"{audit_text}\n\n"
@@ -625,7 +718,7 @@ class VNPTAgent(BaseAgent):
                     if step_had_error:
                         consecutive_errors += 1
                         consecutive_successes = 0
-                        if consecutive_errors >= 3 and active_model != pro_model:
+                        if consecutive_errors >= 3 and active_model != pro_model and not hard_brake_triggered:
                             active_model = pro_model
                             active_reasoning = "low"
                             escalated_from_errors = True
@@ -638,6 +731,49 @@ class VNPTAgent(BaseAgent):
                                 active_reasoning = base_reasoning
                                 escalated_from_errors = False
                                 consecutive_successes = 0
+
+                if is_gui_task and gui_no_change_streak >= 3 and not should_stop:
+                    gui_no_change_streak = 0
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "CẢNH BÁO GUI BỊ KẸT: 3 bước `gui_action` liên tiếp không làm thay đổi màn hình. "
+                                "KHÔNG click lặp lại vị trí cũ nữa! Hãy đổi chiến lược ngay: cuộn trang (`scroll` hoặc `Page_Down`), "
+                                "kiểm tra focus ô nhập/cửa sổ, dùng phím tắt (`Tab`/`Return`/`Escape`), "
+                                "hoặc `gui_screenshot(crop_pixels=...)` để xác định lại tọa độ chính xác."
+                            ),
+                        }
+                    )
+
+                all_finish = bool(traj_calls) and all(c["function_name"] == "finish" for c in traj_calls)
+                all_gui_changed = (
+                    bool(traj_calls)
+                    and all(c["function_name"] == "gui_action" for c in traj_calls)
+                    and step_gui_screen_changed
+                )
+                if not should_stop and not all_finish and not all_gui_changed:
+                    recent_step_sigs.append(_canonical_step_sig(traj_calls))
+                    recent_step_sigs = recent_step_sigs[-12:]
+                    loop_reason = _detect_sig_loop(recent_step_sigs)
+                    if loop_reason:
+                        recent_step_sigs.clear()
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"CẢNH BÁO VÒNG LẶP ({loop_reason}): Bạn đang lặp lại đúng chuỗi lệnh cũ mà không tiến triển. "
+                                    "TUYỆT ĐỐI KHÔNG lặp lại các lệnh vừa rồi nữa! Hãy tổng hợp dữ liệu đã có, "
+                                    "đổi hướng xử lý (viết script Python `/tmp/solve.py` hoặc hoàn tất kết quả `/app/output/`) "
+                                    "và tiến tới `finish`."
+                                ),
+                            }
+                        )
+                        if not hard_brake_triggered and active_model != pro_model:
+                            active_model = pro_model
+                            active_reasoning = "low"
+                            escalated_from_errors = True
+                            consecutive_successes = 0
 
                 if should_stop:
                     break

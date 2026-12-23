@@ -77,17 +77,17 @@ class GatewayLLM:
         base_url: str,
         api_key: str,
         models: dict[str, str],
-        timeout: float = 120.0,
+        timeout: float = 65.0,
         max_retries_internal: int = 4,
     ) -> None:
         self.models = models
         self.max_retries_internal = max_retries_internal
-        # We manage retries explicitly with jitter + semaphore, so keep SDK retries low.
+        # We manage retries explicitly with jitter outside the semaphore, so disable SDK retries.
         self._client = AsyncOpenAI(
             base_url=base_url,
             api_key=api_key,
             timeout=timeout,
-            max_retries=1,
+            max_retries=0,
         )
 
     def model_name(self, alias: str) -> str:
@@ -114,6 +114,7 @@ class GatewayLLM:
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
         parallel_tool_calls: bool = True,
+        timeout: float | None = None,
     ) -> LLMResult:
         full_model = self.model_name(model)
         short = full_model.split("/")[-1]
@@ -125,6 +126,8 @@ class GatewayLLM:
             "temperature": temperature,
             "stream": False,
         }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         if tools:
             kwargs["tools"] = tools
             if tool_choice is not None:
@@ -158,7 +161,7 @@ class GatewayLLM:
                     # Let gateway exception bubble up so Harbor's --retry-include can handle it if needed.
                     raise
                 base_delay = 3.0 * (2**attempt) if isinstance(exc, RateLimitError) else 2.0 * (2**attempt)
-                delay = min(45.0, base_delay + random.uniform(0.5, 2.5))
+                delay = min(15.0, base_delay + random.uniform(0.5, 2.5))
                 await asyncio.sleep(delay)
 
         assert last_err is not None

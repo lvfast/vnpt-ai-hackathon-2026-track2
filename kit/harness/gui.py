@@ -103,7 +103,7 @@ GUI_TOOLS: list[dict[str, Any]] = [
 
 
 _GUI_RUNNER_SCRIPT = r"""
-import base64, json, os, pathlib, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import base64, hashlib, json, os, pathlib, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 req_data = json.loads(sys.argv[1])
 op = req_data["op"]          # "screenshot" or "action"
@@ -143,10 +143,20 @@ def capture_raw_png(dst_path: str):
         if r.returncode != 0:
             raise RuntimeError(f"import screenshot failed: {r.stderr.strip()}")
 
+def capture_raw_hash():
+    try:
+        with tempfile.TemporaryDirectory(prefix="hguih_") as td:
+            raw_png = os.path.join(td, "raw.png")
+            capture_raw_png(raw_png)
+            return hashlib.sha256(pathlib.Path(raw_png).read_bytes()).hexdigest()
+    except Exception:
+        return None
+
 def render_screenshot(draw_grid: bool, crop_pixels):
     with tempfile.TemporaryDirectory(prefix="hgui_") as td:
         raw_png = os.path.join(td, "raw.png")
         capture_raw_png(raw_png)
+        raw_sha256 = hashlib.sha256(pathlib.Path(raw_png).read_bytes()).hexdigest()
 
         ident = subprocess.run(["identify", "-format", "%w %h", raw_png], capture_output=True, text=True, timeout=10)
         if ident.returncode != 0:
@@ -164,7 +174,7 @@ def render_screenshot(draw_grid: bool, crop_pixels):
             y2 = max(y1 + 2, min(h, y2))
             cw, ch = x2 - x1, y2 - y1
             cmd += ["-crop", f"{cw}x{ch}+{x1}+{y1}", "+repage", "-resize", "1400x1400>", "-strip", out_png]
-            out_meta = {"screen_w": w, "screen_h": h, "crop": [x1, y1, x2, y2]}
+            out_meta = {"screen_w": w, "screen_h": h, "crop": [x1, y1, x2, y2], "raw_sha256": raw_sha256}
         else:
             if draw_grid:
                 # Subtle 50px dashed/light lines + clear 100px grid lines with coordinate badges
@@ -198,7 +208,7 @@ def render_screenshot(draw_grid: bool, crop_pixels):
                     cmd += ["-stroke", "none", "-pointsize", "11", "-draw", " ".join(labels)]
 
             cmd += ["-strip", out_png]
-            out_meta = {"screen_w": w, "screen_h": h, "crop": None}
+            out_meta = {"screen_w": w, "screen_h": h, "crop": None, "raw_sha256": raw_sha256}
 
         conv = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if conv.returncode != 0:
@@ -375,6 +385,7 @@ try:
         print(json.dumps({"ok": True, "shot": meta}))
     elif op == "action":
         actions = req_data.get("actions") or [req_data.get("single") or {}]
+        before_hash = capture_raw_hash()
         logs = []
         for idx, act in enumerate(actions[:6]):
             logs.append(exec_one_action(act))
@@ -384,7 +395,19 @@ try:
         if req_data.get("capture_after", True):
             time.sleep(0.45)
             shot = render_screenshot(draw_grid=True, crop_pixels=None)
-        print(json.dumps({"ok": True, "executed": logs, "shot": shot}))
+            after_hash = shot.get("raw_sha256")
+        else:
+            time.sleep(0.3)
+            after_hash = capture_raw_hash()
+        screen_changed = (before_hash != after_hash) if (before_hash and after_hash) else None
+        print(json.dumps({
+            "ok": True,
+            "executed": logs,
+            "shot": shot,
+            "before_hash": before_hash,
+            "after_hash": after_hash,
+            "screen_changed": screen_changed,
+        }))
     else:
         print(json.dumps({"ok": False, "error": f"Unknown op {op}"}))
 except urllib.error.HTTPError as e:
@@ -401,7 +424,7 @@ async def execute_gui_screenshot(
     mode: str,
     draw_grid: bool = True,
     crop_pixels: list[int] | None = None,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, dict[str, Any]]:
     payload = {
         "op": "screenshot",
         "mode": mode,
@@ -412,21 +435,22 @@ async def execute_gui_screenshot(
     try:
         res = await environment.exec(command=cmd, cwd="/app", timeout_sec=35)
     except Exception as exc:
-        return f"ERROR gui_screenshot exec failed: {type(exc).__name__}: {exc}", None
+        return f"ERROR gui_screenshot exec failed: {type(exc).__name__}: {exc}", None, {}
 
     if res.return_code != 0 or not res.stdout:
-        return f"ERROR gui_screenshot failed: {(res.stderr or res.stdout or '')[:500]}", None
+        return f"ERROR gui_screenshot failed: {(res.stderr or res.stdout or '')[:500]}", None, {}
 
     try:
         data = json.loads(res.stdout.strip().splitlines()[-1])
     except Exception as exc:
-        return f"ERROR parsing gui_screenshot output: {exc}", None
+        return f"ERROR parsing gui_screenshot output: {exc}", None, {}
 
     if not data.get("ok"):
-        return f"ERROR gui_screenshot: {data.get('error')}", None
+        return f"ERROR gui_screenshot: {data.get('error')}", None, {}
 
     shot = data["shot"]
     data_url = f"data:image/png;base64,{shot['b64']}"
+    meta = {"raw_sha256": shot.get("raw_sha256")}
     if shot.get("crop"):
         desc = (
             f"Captured GUI zoom crop {shot['crop']} from {shot['screen_w']}x{shot['screen_h']} screen "
@@ -438,7 +462,7 @@ async def execute_gui_screenshot(
             f"Captured GUI screen {shot['screen_w']}x{shot['screen_h']} {grid_tag} "
             f"({shot['bytes'] // 1024} KB). Image attached in next user message."
         )
-    return desc, data_url
+    return desc, data_url, meta
 
 
 async def execute_gui_action(
@@ -446,7 +470,7 @@ async def execute_gui_action(
     *,
     mode: str,
     args: dict[str, Any],
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, dict[str, Any]]:
     actions = args.get("actions")
     single = None if actions else args
     capture_after = bool(args.get("capture_after", True))
@@ -461,20 +485,25 @@ async def execute_gui_action(
     try:
         res = await environment.exec(command=cmd, cwd="/app", timeout_sec=45)
     except Exception as exc:
-        return f"ERROR gui_action exec failed: {type(exc).__name__}: {exc}", None
+        return f"ERROR gui_action exec failed: {type(exc).__name__}: {exc}", None, {}
 
     if res.return_code != 0 or not res.stdout:
-        return f"ERROR gui_action failed: {(res.stderr or res.stdout or '')[:500]}", None
+        return f"ERROR gui_action failed: {(res.stderr or res.stdout or '')[:500]}", None, {}
 
     try:
         data = json.loads(res.stdout.strip().splitlines()[-1])
     except Exception as exc:
-        return f"ERROR parsing gui_action output: {exc}", None
+        return f"ERROR parsing gui_action output: {exc}", None, {}
 
     if not data.get("ok"):
-        return f"ERROR gui_action: {data.get('error')}", None
+        return f"ERROR gui_action: {data.get('error')}", None, {}
 
     executed_str = " -> ".join(data.get("executed", []))
+    meta = {
+        "before_hash": data.get("before_hash"),
+        "after_hash": data.get("after_hash"),
+        "screen_changed": data.get("screen_changed"),
+    }
     shot = data.get("shot")
     if shot:
         data_url = f"data:image/png;base64,{shot['b64']}"
@@ -482,5 +511,5 @@ async def execute_gui_action(
             f"Executed GUI actions: {executed_str}. "
             f"Updated {shot['screen_w']}x{shot['screen_h']} gridded screenshot ({shot['bytes'] // 1024} KB) attached."
         )
-        return desc, data_url
-    return f"Executed GUI actions: {executed_str}.", None
+        return desc, data_url, meta
+    return f"Executed GUI actions: {executed_str}.", None, meta

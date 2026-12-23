@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from typing import Any
 
@@ -257,19 +258,132 @@ async def read_container_image(
     return desc, data_url
 
 
+_CONCRETE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_READONLY_WEB_RE = re.compile(
+    r"(đây\s+là\s+việc\s+tra\s+cứu|chỉ\s+tra\s+cứu|không\s+tạo,\s*sửa,\s*hủy|không\s+thay\s+đổi\s+bất\s+(?:kỳ|cứ))",
+    re.I,
+)
+_WEB_WRITE_INTENT_RE = re.compile(
+    r"(gửi\s+(?:email|thư|mail)|trả\s+lời[^\n]{0,40}thư|cập\s+nhật|điều\s+chỉnh|nhập\s+kho|"
+    r"đổi\s+giá|duyệt|từ\s+chối|đóng\s+(?:yêu\s+cầu|ticket)|hoàn\s+tiền|áp\s+dụng\s+mã|"
+    r"tạo\s+(?:đơn|phiếu)|xử\s+lý[^\n]{0,40}(?:yêu\s+cầu|thư|đơn)|\b(?:POST|PUT|PATCH)\b)",
+    re.I,
+)
+_EXEC_PY_PATH_RE = re.compile(r"""python3?\s+(/tmp/[^\s;&|"'`]+\.py)""")
+_CURL_WRITE_RE = re.compile(
+    r"""curl\b[\s\S]*?(?:-X\s*["']?(?:POST|PUT|PATCH)\b|\s(?:-d|--data(?:-[a-z]+)?|-F|--form)\b)""",
+    re.I,
+)
+_INLINE_PY_RE = re.compile(r"\bpython3?\s+(?:-c\b|-\s*<<)")
+_PY_HTTP_WRITE_RE_STR = (
+    r"""(?:method\s*=\s*["'](?:POST|PUT|PATCH)["']|\.(?:post|put|patch)\s*\(|"""
+    r"""Request\([^)]*data\s*=|urlopen\([^)]*data\s*=|http\.client.*(?:POST|PUT|PATCH))"""
+)
+_PY_HTTP_WRITE_RE = re.compile(_PY_HTTP_WRITE_RE_STR, re.I | re.S)
+
+
+def extract_required_json_keys(instruction: str) -> list[str]:
+    """Extract concrete top-level JSON object keys from the first fenced ```json {...}``` block."""
+    if not instruction:
+        return []
+    blocks = re.findall(r"```json\s*(.*?)```", instruction, re.S | re.I)
+    target = next((b.strip() for b in blocks if b.strip().startswith("{")), "")
+    if not target:
+        return []
+
+    keys: list[str] = []
+    seen: set[str] = set()
+    i = 0
+    n = len(target)
+    brace_depth = 0
+    in_string = False
+    escape = False
+    while i < n:
+        ch = target[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+            elif ch == '"':
+                if brace_depth == 1:
+                    start = i + 1
+                    j = start
+                    esc = False
+                    while j < n:
+                        cj = target[j]
+                        if esc:
+                            esc = False
+                        elif cj == "\\":
+                            esc = True
+                        elif cj == '"':
+                            break
+                        j += 1
+                    if j < n:
+                        candidate = target[start:j]
+                        k = j + 1
+                        while k < n and target[k].isspace():
+                            k += 1
+                        if k < n and target[k] == ":":
+                            if _CONCRETE_KEY_RE.match(candidate) and candidate not in seen:
+                                seen.add(candidate)
+                                keys.append(candidate)
+                        i = j
+                    else:
+                        break
+                else:
+                    in_string = True
+        i += 1
+    return keys
+
+
+def instruction_requires_web_write(instruction: str) -> bool:
+    """Return True if instruction asks to mutate web/mail state (not read-only)."""
+    if not instruction:
+        return False
+    if _READONLY_WEB_RE.search(instruction):
+        return False
+    return bool(_WEB_WRITE_INTENT_RE.search(instruction))
+
+
+def detect_shell_web_write(command: str) -> tuple[bool, list[str]]:
+    """Detect direct HTTP write commands (curl/inline python) and executed /tmp/*.py scripts."""
+    if not command:
+        return False, []
+    executed_scripts = list(dict.fromkeys(_EXEC_PY_PATH_RE.findall(command)))
+    is_direct_write = bool(
+        _CURL_WRITE_RE.search(command)
+        or (_INLINE_PY_RE.search(command) and _PY_HTTP_WRITE_RE.search(command))
+    )
+    return is_direct_write, executed_scripts
+
+
 async def run_prefinish_check(
     environment: BaseEnvironment,
     baseline_hashes: dict[str, str] | None = None,
     instruction: str = "",
+    *,
+    is_gui_task: bool = False,
+    has_web_services: bool = False,
+    gui_screen_changed: bool | None = None,
+    web_write_detected: bool = False,
+    executed_py_scripts: list[str] | None = None,
 ) -> tuple[bool, str]:
-    """Deterministic gate before stopping:
+    """Deterministic 0-token gate before V-PRO AUDIT:
     1) Verify every `/app/output/<filename>` explicitly mentioned in `instruction` exists
        (if `instruction` explicitly says no `/app/output/<filename>` is needed, allow empty `/app/output`).
-    2) Every .json and .csv in /app/output parses cleanly.
+    2) Verify non-empty output files, valid JSON/CSV syntax, and required top-level JSON keys.
     3) Every original input file in baseline_hashes is untouched (exact SHA-256).
+    4) Verify web write occurred (POST/PUT/PATCH) when task requires web/mail mutation,
+       and GUI screen changed from initial state on GUI tasks.
     """
-    import re
-
     expected_files = sorted(
         {
             m.rstrip(".")
@@ -281,16 +395,25 @@ async def run_prefinish_check(
         re.search(r"không\s+cần\s+ghi[^\n]{0,60}/app/output", instruction or "", re.I)
     )
     require_any_output = bool(expected_files) or ("/app/output" in (instruction or "") and not no_output_phrase)
+    required_json_keys = extract_required_json_keys(instruction)
+    require_web_write = has_web_services and not is_gui_task and instruction_requires_web_write(instruction)
 
     spec_json = json.dumps(
         {
             "baseline": baseline_hashes or {},
             "expected_files": expected_files,
             "require_any_output": require_any_output,
+            "required_json_keys": required_json_keys,
+            "require_web_write": require_web_write,
+            "web_write_detected": bool(web_write_detected),
+            "executed_py_scripts": list(executed_py_scripts or []),
+            "is_gui_task": bool(is_gui_task),
+            "gui_screen_changed": gui_screen_changed,
+            "py_http_write_re": _PY_HTTP_WRITE_RE_STR,
         }
     )
     py_code = r"""
-import csv, hashlib, json, pathlib, sys
+import csv, hashlib, json, pathlib, re, sys
 
 def sha256_file(p: pathlib.Path) -> str:
     h = hashlib.sha256()
@@ -303,10 +426,18 @@ spec = json.loads(sys.argv[1])
 baseline = spec['baseline']
 expected_files = spec['expected_files']
 require_any_output = spec['require_any_output']
+required_json_keys = spec['required_json_keys']
+require_web_write = spec['require_web_write']
+web_write_detected = spec['web_write_detected']
+executed_py_scripts = spec['executed_py_scripts']
+is_gui_task = spec['is_gui_task']
+gui_screen_changed = spec['gui_screen_changed']
+py_http_write_re = re.compile(spec['py_http_write_re'], re.I | re.S)
 
 out = pathlib.Path('/app/output')
 files = sorted(p for p in out.rglob('*') if p.is_file()) if out.is_dir() else []
 rel_names = [str(p.relative_to(out)) for p in files]
+json_files = [p for p in files if p.suffix.lower() == '.json']
 errs = []
 print('OUTPUT_FILES:', rel_names)
 
@@ -318,10 +449,19 @@ elif require_any_output and not files:
     errs.append('/app/output is empty')
 
 for p in files:
+    if p.stat().st_size == 0:
+        errs.append(f'{p.name}: empty (0 bytes) file')
+        continue
     suf = p.suffix.lower()
     if suf == '.json':
         try:
-            json.loads(p.read_text(encoding='utf-8'))
+            data = json.loads(p.read_text(encoding='utf-8'))
+            if data is None or data == {} or data == "":
+                errs.append(f'{p.name}: JSON value is empty/null')
+            elif required_json_keys and isinstance(data, dict) and len(json_files) == 1:
+                missing_keys = [k for k in required_json_keys if k not in data]
+                if missing_keys:
+                    errs.append(f'{p.name}: missing required top-level key(s): ' + ', '.join(missing_keys))
         except Exception as e:
             errs.append(f'{p.name}: invalid JSON ({e})')
     elif suf == '.csv':
@@ -330,6 +470,8 @@ for p in files:
                 rows = list(csv.reader(f))
             if not rows:
                 errs.append(f'{p.name}: empty CSV')
+            elif not any(cell.strip() for cell in rows[0]):
+                errs.append(f'{p.name}: empty CSV header row')
         except Exception as e:
             errs.append(f'{p.name}: invalid CSV ({e})')
 
@@ -342,6 +484,22 @@ for fpath, want_hash in baseline.items():
         modified.append(f'MODIFIED: {fpath}')
 if modified:
     errs.append('Original input files altered: ' + ', '.join(modified[:5]))
+
+if require_web_write and not web_write_detected:
+    for sp in executed_py_scripts:
+        sp_path = pathlib.Path(sp)
+        if sp_path.is_file():
+            try:
+                if py_http_write_re.search(sp_path.read_text(encoding='utf-8', errors='replace')):
+                    web_write_detected = True
+                    break
+            except Exception:
+                pass
+    if not web_write_detected:
+        errs.append('No real web write (POST/PUT/PATCH) detected in executed commands/scripts for a task requiring web/mail updates.')
+
+if is_gui_task and gui_screen_changed is False:
+    errs.append('GUI screen never changed from initial state; perform the required GUI actions before calling finish.')
 
 print('ERRORS:', json.dumps(errs, ensure_ascii=False))
 sys.exit(1 if errs else 0)
