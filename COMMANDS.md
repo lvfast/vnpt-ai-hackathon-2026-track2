@@ -8,7 +8,7 @@
 
 - **Project:** `vnpt-track2-2026-lvfast`
 - **Zone:** `asia-southeast1-b` (Singapore)
-- **Cấu hình:** `e2-standard-8` (8 vCPU, 32 GB RAM, 100 GB SSD)
+- **Cấu hình:** `e2-standard-4` (4 vCPU, 16 GB RAM, 100 GB SSD)
 
 ### SSH vào VM
 ```powershell
