@@ -1,4 +1,4 @@
-"""VNPTAgent — Full Modular Harbor BaseAgent (v1.0.0) for Track 2.
+"""VNPTAgent — Full Modular Harbor BaseAgent (v2.1.0) for Track 2.
 
 Capabilities in v1.0.0:
 - Fast read-only Auto-Recon (file hashes, PDF/TXT pre-extraction, 1-GET Web App menu discovery, GUI detection)
