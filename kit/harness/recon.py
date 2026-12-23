@@ -227,7 +227,11 @@ class ReconReport:
             lines.append(f"- Dịch vụ nội bộ đang chạy: {', '.join(active_services)}")
         flags = []
         if self.has_session:
-            flags.append("`/app/.session` (cookie phiên)")
+            flags.append(
+                "`/app/.session` (cookie phiên dạng chuỗi header thô `session=...` — dùng "
+                "`curl -H \"Cookie: $(cat /app/.session)\"` hoặc header `Cookie` trong Python; "
+                "**KHÔNG** dùng `curl -b /app/.session` vì file không phải cookie-jar)"
+            )
         if self.has_gui_token:
             flags.append("`/app/.gui_token` (GUI HTTP API `gui.local:8000`)")
         if self.has_x11:

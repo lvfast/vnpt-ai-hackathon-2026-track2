@@ -67,6 +67,11 @@ HƯỚNG DẪN CHUYÊN BIỆT CHO NHIỆM VỤ GIAO DIỆN ĐỒ HỌA (GUI):
 - Khi gõ tiếng Việt vào phần mềm/thư trả lời: PHẢI viết đúng tiếng Việt có dấu UTF-8 đầy đủ như đề bài yêu cầu (`gui_action` hỗ trợ gõ đầy đủ tiếng Việt có dấu trên cả hai chế độ GUI).
 - TRƯỚC KHI bấm các nút không thể hoàn tác ("Duyệt", "Từ chối", "Đóng yêu cầu", "Gửi thư"): hãy đọc hết quy chế + mở xem toàn bộ chứng từ/tab liên quan, ghi dữ liệu ra script Python ở `/tmp/solve.py` để tính toán & kiểm tra từng điều kiện, chắc chắn 100% danh sách duyệt/từ chối/mã lý do rồi mới bấm chính xác từng mục và kiểm tra màn hình xác nhận ("Đã lưu đáp án" / trạng thái đã cập nhật)."""
 
+GUI_DESKTOP_ADDENDUM_PROMPT = """
+- KIẾN TRÚC GUI DESKTOP: `gui.local:8000` CHỈ là API điều khiển màn hình từ xa (`/v1/screenshot`, `/v1/action`) mà `gui_screenshot`/`gui_action` đã dùng sẵn. Web app/ERP và tài liệu PDF chỉ mở được BÊN TRONG trình duyệt trên màn hình GUI.
+- TUYỆT ĐỐI KHÔNG `curl`/`wget`/Python HTTP tới URL web app hay PDF (kể cả qua `gui.local:8000`), KHÔNG đọc `/etc/hosts`, KHÔNG quét dải IP nội bộ (`172.x`, `10.x`) hay dò cổng — container không truy cập được các dịch vụ đó và chỉ phí bước. Mọi thao tác & đọc tài liệu phải qua `gui_action`/`gui_screenshot`.
+- Đọc PDF trong trình duyệt: chụp `gui_screenshot(crop_pixels=...)` từng nửa trang (vùng lớn), cuộn bằng `scroll`/`Page_Down`; không bấm thử linh tinh trên thanh công cụ."""
+
 AUDIT_SYSTEM_PROMPT = """Bạn là kiểm toán viên kỹ thuật độc lập cực kỳ khắt khe cho bài thi VNPT AI Track 2.
 Nhiệm vụ của bạn: đối chiếu ĐỀ BÀI + QUY CHẾ với SCRIPT TÍNH TOÁN, TÓM TẮT THAO TÁC và KẾT QUẢ HIỆN TẠI trong `/app/output/` để phát hiện MỌI sai sót dù nhỏ nhất (vì sai 1 chi tiết là mất 50% điểm toàn bài).
 
@@ -76,6 +81,7 @@ Hãy rà soát có hệ thống:
 3. Dữ liệu đầu vào có bị bỏ sót không? (phân trang web app, cuộn danh sách GUI, lật hết các trang chứng từ/hợp đồng, phiếu hoàn tiền chuyển kỳ).
 4. Định dạng `/app/output/` (nếu đề yêu cầu ghi file) có khớp 100% đề bài không? (tên file, khóa JSON, kiểu int vs str, tên cột CSV, không có dòng thừa). Nếu đề ghi rõ không cần ghi file vào `/app/output/` mà chỉ lưu trong app GUI, xác nhận agent đã bấm nút lưu trong app.
 5. Kiểm tra tính nhất quán số học (tổng tiền duyệt, tổng thu nhập, đơn giá × SL...).
+6. Đối chiếu mục "CÁC LỆNH run_shell VÀ OUTPUT GẦN NHẤT": code thực sự đã tính gì, và dữ liệu in ra trong stdout (ví dụ phiếu hoàn/điều chỉnh lập sau ngày khóa sổ, bản ghi ngoài phạm vi) có được xử lý đúng trong kết quả cuối không. Nếu stdout cho thấy một bản ghi lẽ ra phải ảnh hưởng tới kết quả mà code bỏ qua → FAIL.
 
 Trả lời ngắn gọn bằng tiếng Việt theo đúng cấu trúc:
 - Nếu KHÔNG tìm thấy lỗi nào đáng kể: dòng đầu tiên ghi chính xác `VERDICT: PASS`.
@@ -138,6 +144,23 @@ def _compact_history_chunked(messages: list[dict[str, Any]], *, keep_recent_msgs
                         )
 
 
+def _format_shell_evidence(evidence: list[tuple[str, str]], *, max_chars: int) -> str:
+    """Render recent successful run_shell (command, output) pairs; newest are kept when trimming."""
+    if not evidence:
+        return "(không có lệnh run_shell thành công nào)"
+    blocks: list[str] = []
+    used = 0
+    for cmd, out in reversed(evidence):
+        block = f"$ {cmd[:1800]}\n{out[:1500]}"
+        if used + len(block) > max_chars:
+            if not blocks:
+                blocks.append(block[:max_chars])
+            break
+        blocks.append(block)
+        used += len(block)
+    return "\n\n---\n\n".join(reversed(blocks))
+
+
 def _canonical_step_sig(traj_calls: list[dict[str, Any]]) -> str:
     """Build a canonical signature for a step's tool calls to catch successful-command loops."""
     pairs = [
@@ -176,6 +199,8 @@ class VNPTAgent(BaseAgent):
     # Start the V-Pro audit only if at least this much time is left before HARD_STOP.
     AUDIT_MIN_REMAINING_SEC = 60.0
     MAX_READS_PER_IMAGE = 4
+    SHELL_EVIDENCE_KEEP = 6
+    AUDIT_EVIDENCE_MAX_CHARS = 8_000
     COMPACT_TRIGGER_TOKENS = 26_000
     DEFAULT_MAX_IMAGES = 5
 
@@ -202,54 +227,72 @@ class VNPTAgent(BaseAgent):
         traj: TrajectoryWriter,
         context: AgentContext,
         deadline: float | None = None,
+        shell_evidence: list[tuple[str, str]] | None = None,
     ) -> tuple[bool, str]:
         try:
             snapshot = await collect_audit_snapshot(environment)
         except Exception as exc:
             snapshot = f"(snapshot unavailable: {type(exc).__name__}: {exc})"
         policy_block = recon.policy_summary_for_audit(max_chars=12_000)
+        evidence_block = _format_shell_evidence(shell_evidence or [], max_chars=self.AUDIT_EVIDENCE_MAX_CHARS)
 
         audit_user = (
             f"## ĐỀ BÀI\n{instruction.strip()}\n\n"
             f"## TÀI LIỆU QUY CHẾ / HƯỚNG DẪN ĐÃ TRÍCH\n{policy_block}\n\n"
             f"## TÓM TẮT CỦA AGENT\n{finish_summary}\n\n"
+            f"## CÁC LỆNH run_shell VÀ OUTPUT GẦN NHẤT (cũ → mới)\n{evidence_block}\n\n"
             f"## SCRIPT TRONG /tmp VÀ KẾT QUẢ HIỆN TẠI TRONG /app/output\n{snapshot or '(trống)'}"
         )
         audit_messages = [
             {"role": "system", "content": AUDIT_SYSTEM_PROMPT},
-            {"role": "user", "content": truncate_text(audit_user, 32_000)},
+            {"role": "user", "content": truncate_text(audit_user, 40_000)},
         ]
 
-        try:
-            res = await llm.chat(
-                model=pro_model,
-                messages=audit_messages,
-                max_tokens=14336,
-                temperature=0.2,
-                reasoning_effort=audit_effort,
-                timeout=95.0,
-                deadline=deadline,
+        verdict_text = ""
+        for attempt in range(2):
+            if attempt == 1:
+                # First answer was empty (reasoning ate the token budget): retry once, asking for brevity,
+                # only if there is still time for a useful audit.
+                if deadline is not None and deadline - time.monotonic() < 40.0:
+                    break
+                audit_messages = audit_messages + [
+                    {
+                        "role": "user",
+                        "content": "Lần trước bạn không kịp trả lời. Suy nghĩ NGẮN GỌN, dòng đầu tiên bắt buộc là `VERDICT: PASS` hoặc `VERDICT: FAIL`.",
+                    }
+                ]
+            try:
+                res = await llm.chat(
+                    model=pro_model,
+                    messages=audit_messages,
+                    max_tokens=14336,
+                    temperature=0.2,
+                    reasoning_effort=audit_effort,
+                    timeout=95.0,
+                    deadline=deadline,
+                )
+            except Exception as exc:
+                return True, f"(V Pro audit skipped due to {type(exc).__name__}: {exc})"
+
+            context.n_input_tokens = (context.n_input_tokens or 0) + res.prompt_tokens
+            context.n_output_tokens = (context.n_output_tokens or 0) + res.completion_tokens
+            context.n_cache_tokens = (context.n_cache_tokens or 0) + res.cached_tokens
+
+            verdict_text = (res.content or "").strip()
+            traj.add_agent_step(
+                model_name=res.model,
+                response_id=res.response_id,
+                message=f"[V-PRO AUDIT ({audit_effort}){' retry' if attempt else ''}]\n{verdict_text}",
+                reasoning_content=res.reasoning_content,
+                prompt_tokens=res.prompt_tokens,
+                completion_tokens=res.completion_tokens,
+                cached_tokens=res.cached_tokens,
             )
-        except Exception as exc:
-            return True, f"(V Pro audit skipped due to {type(exc).__name__}: {exc})"
-
-        context.n_input_tokens = (context.n_input_tokens or 0) + res.prompt_tokens
-        context.n_output_tokens = (context.n_output_tokens or 0) + res.completion_tokens
-        context.n_cache_tokens = (context.n_cache_tokens or 0) + res.cached_tokens
-
-        verdict_text = (res.content or "").strip()
-        traj.add_agent_step(
-            model_name=res.model,
-            response_id=res.response_id,
-            message=f"[V-PRO AUDIT ({audit_effort})]\n{verdict_text}",
-            reasoning_content=res.reasoning_content,
-            prompt_tokens=res.prompt_tokens,
-            completion_tokens=res.completion_tokens,
-            cached_tokens=res.cached_tokens,
-        )
+            if verdict_text:
+                break
 
         if not verdict_text:
-            return True, "(V Pro audit returned empty due to length; skipping block)"
+            return True, "(V Pro audit returned empty twice / no time to retry; skipping block)"
         first_lines = "\n".join(verdict_text.splitlines()[:3]).upper()
         passed = "VERDICT: PASS" in first_lines and "VERDICT: FAIL" not in first_lines
         return passed, verdict_text
@@ -293,6 +336,8 @@ class VNPTAgent(BaseAgent):
         is_gui_task = gui_mode is not None
         active_tools = CORE_TOOLS + GUI_TOOLS if is_gui_task else CORE_TOOLS
         sys_prompt = SYSTEM_PROMPT + GUI_ADDENDUM_PROMPT if is_gui_task else SYSTEM_PROMPT
+        if gui_mode == "desktop":
+            sys_prompt += GUI_DESKTOP_ADDENDUM_PROMPT
 
         user_prompt = (
             f"## Nhiệm vụ\n{instruction.strip()}\n\n"
@@ -355,7 +400,19 @@ class VNPTAgent(BaseAgent):
         web_write_detected = False
         executed_py_scripts: set[str] = set()
         image_read_counts: dict[tuple[str, int], int] = {}
+        recent_shell_evidence: list[tuple[str, str]] = []
         max_steps = self.MAX_STEPS_GUI if is_gui_task else self.MAX_STEPS
+
+        # Every harness-injected text nudge (time brake, loop/GUI-stuck warnings, no-tool-call
+        # reminders...) is mirrored into trajectory.json as a `[HARNESS]` user step for later stats.
+        logged_upto = len(messages)
+
+        def _log_new_nudges() -> None:
+            nonlocal logged_upto
+            for m in messages[logged_upto:]:
+                if m.get("role") == "user" and isinstance(m.get("content"), str):
+                    traj.add_user_step(f"[HARNESS] {m['content']}")
+            logged_upto = len(messages)
 
         try:
             for step_idx in range(max_steps):
@@ -415,6 +472,7 @@ class VNPTAgent(BaseAgent):
                         }
                     )
 
+                _log_new_nudges()
                 _prune_old_images(messages, max_images=self.DEFAULT_MAX_IMAGES)
                 est_tokens = _estimate_tokens(messages)
                 if est_tokens > self.COMPACT_TRIGGER_TOKENS:
@@ -567,6 +625,8 @@ class VNPTAgent(BaseAgent):
                                 if is_direct_write:
                                     web_write_detected = True
                                 executed_py_scripts.update(py_paths)
+                                recent_shell_evidence.append((cmd, tool_out))
+                                del recent_shell_evidence[: -self.SHELL_EVIDENCE_KEEP]
                             else:
                                 # Non-zero exit, exec exception or timeout all count toward escalation.
                                 step_had_error = True
@@ -734,6 +794,7 @@ class VNPTAgent(BaseAgent):
                                     context=context,
                                     # Keep ~15s after the audit so the agent can still react/stop cleanly.
                                     deadline=min(llm_deadline, start_ts + self.HARD_STOP_ELAPSED_SEC - 15.0),
+                                    shell_evidence=list(recent_shell_evidence),
                                 )
                                 if audit_ok:
                                     tool_out = f"ACCEPTED. Pre-finish OK & V-Pro Audit PASSED:\n{check_msg}"
@@ -850,6 +911,7 @@ class VNPTAgent(BaseAgent):
                     break
         finally:
             try:
+                _log_new_nudges()
                 traj.add_user_step(f"[HARNESS] llm_stats={json.dumps(llm.stats)}")
             except Exception:
                 pass

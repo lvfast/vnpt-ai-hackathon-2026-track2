@@ -52,6 +52,7 @@ GUI_TOOLS: list[dict[str, Any]] = [
                 "Supported action types: "
                 "`click` (x, y, optional button='left'|'right'), "
                 "`double_click` (x, y), "
+                "`triple_click` (x, y — select a whole line/field), "
                 "`drag` (x, y, to_x, to_y), "
                 "`type` (text — full UTF-8 Vietnamese accents supported; optional clear_first=true to Ctrl+A & BackSpace first), "
                 "`key` (keys — e.g. ['Return'], ['Tab'], ['ctrl', 'a'], ['Page_Down']), "
@@ -63,7 +64,7 @@ GUI_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "type": {
                         "type": "string",
-                        "enum": ["click", "double_click", "drag", "type", "key", "scroll", "wait"],
+                        "enum": ["click", "double_click", "triple_click", "drag", "type", "key", "scroll", "wait"],
                         "description": "Single action type (omit if passing `actions` list).",
                     },
                     "x": {"type": "integer", "description": "Screen pixel X coordinate."},
@@ -281,6 +282,13 @@ def exec_one_action(act: dict) -> str:
             payload = {"type": "double_click", "x": int(act["x"]), "y": int(act["y"])}
             desktop_request("POST", "/v1/action", payload)
             return f"double_click({payload['x']}, {payload['y']})"
+        elif atype == "triple_click":
+            # The desktop API has no native triple click: a double click followed immediately by a
+            # click at the same point is interpreted by the browser as a triple click.
+            x, y = int(act["x"]), int(act["y"])
+            desktop_request("POST", "/v1/action", {"type": "double_click", "x": x, "y": y})
+            desktop_request("POST", "/v1/action", {"type": "click", "x": x, "y": y})
+            return f"triple_click({x}, {y})"
         elif atype == "drag":
             payload = {
                 "type": "drag",
@@ -336,6 +344,10 @@ def exec_one_action(act: dict) -> str:
             x, y = int(act["x"]), int(act["y"])
             subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", "2", "--delay", "80", "1"], env=env, check=True, timeout=6)
             return f"x11_double_click({x}, {y})"
+        elif atype == "triple_click":
+            x, y = int(act["x"]), int(act["y"])
+            subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", "3", "--delay", "60", "1"], env=env, check=True, timeout=6)
+            return f"x11_triple_click({x}, {y})"
         elif atype == "drag":
             x, y, tx, ty = int(act["x"]), int(act["y"]), int(act["to_x"]), int(act["to_y"])
             subprocess.run(["xdotool", "mousemove", str(x), str(y), "mousedown", "1", "mousemove", str(tx), str(ty), "mouseup", "1"], env=env, check=True, timeout=8)
